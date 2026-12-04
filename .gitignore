@@ -1,0 +1,36 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# ---- 模型权重（体积大，自己下载后放 models/，见 README）----
+models/
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.safetensors
+
+# ---- 第三方运行时（体积大，按 README 用 pip 装）----
+third_party/
+
+# ---- 构建 / 分发产物 ----
+build/
+dist/
+release/
+*.spec
+
+# ---- 运行期数据（项目、日志、缓存）----
+workspace/
+.ultralytics/
+runs/
+docs/*.docx
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
