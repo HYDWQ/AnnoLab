@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import theme
+from demo_data import DEMO_CLASSES, DEMO_GT, DEMO_PRED, DEMO_RUNS
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 DEFAULT_ROOT = Path(os.environ.get("ANNOLAB_HOME", Path.home() / "AnnoLabProjects"))
@@ -459,24 +460,6 @@ def _image_file_name(images, image_id) -> str:
 # ---------------------------------------------------------------------------
 # demo project
 # ---------------------------------------------------------------------------
-DEMO_CLASSES = [
-    ("person", "#22C55E"),
-    ("car", "#3B82F6"),
-    ("building", "#F59E0B"),
-    ("bicycle", "#8B5CF6"),
-]
-
-DEMO_BOXES = {
-    "street-01.jpg": [(0, [0.04, 0.55, 0.13, 0.90]), (0, [0.14, 0.58, 0.21, 0.88]),
-                      (1, [0.82, 0.66, 0.97, 0.86])],
-    "street-02.jpg": [(0, [0.33, 0.60, 0.40, 0.92]), (1, [0.58, 0.70, 0.77, 0.95]),
-                      (1, [0.78, 0.64, 0.92, 0.88])],
-    "city-01.jpg": [(1, [0.06, 0.60, 0.33, 0.83])],
-    "city-02.jpg": [(2, [0.45, 0.25, 0.75, 0.85]), (0, [0.05, 0.55, 0.12, 0.86])],
-    "street-03.jpg": [(0, [0.02, 0.60, 0.10, 0.92]), (1, [0.55, 0.55, 0.72, 0.72])],
-}
-
-
 def compute_parts(images: list[str], split: dict, seed_key: str = "") -> dict:
     """Deterministically split images into train/val/test by the given ratios."""
     total = sum(float(v) for v in split.values()) or 1.0
@@ -510,8 +493,6 @@ def _copy_samples(root: Path) -> list[str]:
     mapping = {
         "photo04.jpg": "street-01.jpg",
         "photo03.jpg": "street-02.jpg",
-        "photo00.jpg": "city-01.jpg",
-        "photo02.jpg": "city-02.jpg",
         "photo01.jpg": "street-03.jpg",
     }
     for src, dst in mapping.items():
@@ -529,40 +510,24 @@ def create_demo(root: Path | None = None) -> Project:
     project.classes = [{"name": n, "color": c} for n, c in DEMO_CLASSES]
     names = _copy_samples(root)
     ds = project.add_dataset("street-0812", str(root / "images"), names)
-    ds.split = {"train": 60, "val": 20, "test": 20}
+    # 演示项目全部划入验证集：评估页一打开就有 3 张图的完整指标
+    ds.split = {"train": 0, "val": 100, "test": 0}
     ds.parts = compute_parts(ds.images, ds.split, ds.id)
 
-    rng = random.Random(7)
-    for image, boxes in DEMO_BOXES.items():
+    for image, boxes in DEMO_GT.items():
         key = project.key_for(ds.id, image)
+        if not key:
+            continue
         project.annotations[key] = [
             Annotation("rect", cls, [[x1, y1], [x2, y2]]) for cls, (x1, y1, x2, y2) in boxes
         ]
-        # a plausible "previous run" prediction set: mostly right, a few misses/offsets
-        preds = []
-        for cls, (x1, y1, x2, y2) in boxes:
-            if rng.random() < 0.22:
-                continue
-            dx = rng.uniform(-0.02, 0.02)
-            dy = rng.uniform(-0.02, 0.02)
-            conf = rng.uniform(0.45, 0.97)
-            preds.append(Annotation("rect", cls,
-                                    [[x1 + dx, y1 + dy], [x2 + dx, y2 + dy]], conf))
-        if rng.random() < 0.5:
-            bx, by = rng.uniform(0.2, 0.7), rng.uniform(0.2, 0.7)
-            preds.append(Annotation("rect", rng.randrange(len(DEMO_CLASSES)),
-                                    [[bx, by], [bx + 0.08, by + 0.12]],
-                                    rng.uniform(0.3, 0.55)))
-        project.predictions[key] = preds
+        project.predictions[key] = [
+            Annotation("rect", cls, [[x1, y1], [x2, y2]], score)
+            for cls, (x1, y1, x2, y2), score in DEMO_PRED.get(image, [])
+        ]
 
-    project.runs = [
-        {"name": "run-1023", "model": "YOLOv8s-seg", "mAP50": 0.892, "P": 0.904,
-         "R": 0.867, "time": "今天 14:20", "demo": True},
-        {"name": "run-1019", "model": "YOLOv8s-seg", "mAP50": 0.873, "P": 0.896,
-         "R": 0.871, "time": "10-19 18:02", "demo": True},
-        {"name": "run-1012", "model": "YOLOv8m", "mAP50": 0.861, "P": 0.889,
-         "R": 0.854, "time": "10-12 09:41", "demo": True},
-    ]
+    project.predictions_demo = False
+    project.runs = [dict(run) for run in DEMO_RUNS]
     project.save()
     return project
 

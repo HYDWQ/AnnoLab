@@ -136,7 +136,7 @@ class EvaluationPage(QWidget):
         rh.addWidget(cm_card, 5)
         lay.addWidget(row, 1)
 
-        table_card = widgets.Card("各类别指标", "验证集")
+        table_card = widgets.Card("各类别指标")
         slider_box = QWidget()
         sl = QHBoxLayout(slider_box)
         sl.setContentsMargins(0, 0, 0, 0)

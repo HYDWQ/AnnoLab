@@ -181,7 +181,8 @@ class DashboardPage(QWidget):
         head = QHBoxLayout()
         num = QVBoxLayout()
         num.setSpacing(0)
-        num.addWidget(widgets.label("yolov8s-seg · 验证集", "faint"))
+        weight = Path(p.settings.get("weights", "") or "").stem or "未指定模型"
+        num.addWidget(widgets.label(f"{weight} · 验证集", "faint"))
         big = widgets.label(f"{result['mAP50']:.3f}")
         big.setObjectName("hero")
         num.addWidget(big)
