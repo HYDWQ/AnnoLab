@@ -147,7 +147,7 @@ python tools\fetch_sam3.py --source hf --check    # 只验证权限
 
 ### 仓库里有什么 / 缺什么
 
-仓库只提交源码（约 4 MB）。下面这些体积大或在本地生成的东西都在 `.gitignore` 里，需要自己准备：
+仓库只提交源码（约 3.6 MB）。下面这些体积大或在本地生成的东西都在 `.gitignore` 里，需要自己准备：
 
 | 路径 | 内容 | 怎么拿到 |
 | --- | --- | --- |
@@ -174,10 +174,10 @@ powershell -ExecutionPolicy Bypass -File build_exe.ps1
 # 产物：dist\AnnoLab\AnnoLab.exe（整目录拷贝到目标机器即可运行）
 ```
 
-打包脚本默认用 `E:\anaconda3\Scripts\conda.exe` 的 `base` 环境；换环境改参数即可：
+打包脚本会自己找 conda（环境变量 `ANNOLAB_CONDA` > PATH > 常见安装位置），找不到时用 `-Conda` 显式指定：
 
 ```powershell
-.\build_exe.ps1 -EnvName myenv -Conda "C:\ProgramData\anaconda3\Scripts\conda.exe"
+.\build_exe.ps1 -EnvName annolab -Conda "D:\anaconda3\Scripts\conda.exe"
 ```
 
 打包版**不含** torch / ultralytics / sam3 运行时（体积原因，见脚本里的 `--exclude-module`）：
@@ -207,10 +207,8 @@ annolab/
 ## 测试
 
 ```powershell
-E:\anaconda3\python.exe tests\smoke_test.py
+conda run -n annolab python tests\smoke_test.py
 ```
-
-（换成你自己的 Python 路径，例如 `conda run -n annolab python tests\smoke_test.py`。）
 
 24 项端到端检查：项目读写、目录扫描、COCO/YOLO 标注导入、标注增删/撤销、YOLO 推理、SAM 分割、
 指标计算、COCO/PDF 导出、数据集删除后各页可用。
@@ -224,4 +222,17 @@ E:\anaconda3\python.exe tests\smoke_test.py
 - 打包版（`dist/AnnoLab`）为了体积禁用了 torch / ultralytics：**能标注、能看报告，但不能跑推理**。
   需要在目标机器上推理时，请装 `ultralytics` 后使用源码版，或重新打包时去掉排除项。
 - 演示 GT 由模型结果生成，只适合看界面流程；评估指标要以你自己的人工标注为准。
+
+## 关于
+
+个人项目，2026 年 3 月起持续开发，目前约 6400 行 Python。
+
+- 作者：HYDWQ
+- 仓库：https://github.com/HYDWQ/AnnoLab
+
+欢迎提 issue 交流；如果能帮到你，点个 star 就好。
+
+## 开源协议
+
+[MIT](LICENSE)
 
