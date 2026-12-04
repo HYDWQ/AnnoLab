@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,8 +31,49 @@ VENDOR_DIRS = [
     ROOT.parent / "third_party" / "ultralytics-main",
     ROOT / "third_party" / "ultralytics-main",
 ]
-CONDA_CANDIDATES = [Path("E:/anaconda3/Scripts/conda.exe"),
-                    Path("C:/ProgramData/anaconda3/Scripts/conda.exe")]
+def _conda_candidates() -> list[Path]:
+    """Look for conda the way a shell would, then fall back to the usual spots.
+
+    ``ANNOLAB_CONDA`` wins over everything, so a machine with an exotic install
+    (mamba, micromamba, a drive letter other than C:) only needs one variable.
+    Before the guesses, the running interpreter is asked where its own conda
+    lives — that is exact, and it is how a working setup is found with no
+    configuration at all.
+    """
+    found: list[Path] = []
+    override = os.environ.get("ANNOLAB_CONDA") or os.environ.get("CONDA_EXE")
+    if override:
+        found.append(Path(override))
+    for prefix in (sys.prefix, getattr(sys, "base_prefix", sys.prefix)):
+        base = Path(prefix)
+        for rel in ("Scripts/conda.exe", "condabin/conda.bat", "bin/conda"):
+            found.append(base / rel)
+        # envs/<name> -> the root that owns it
+        if base.parent.name.lower() == "envs":
+            found.append(base.parent.parent / "Scripts" / "conda.exe")
+            found.append(base.parent.parent / "bin" / "conda")
+    for name in ("conda", "conda.exe", "micromamba", "micromamba.exe"):
+        which = shutil.which(name)
+        if which:
+            found.append(Path(which))
+    home = Path.home()
+    found += [
+        Path("C:/ProgramData/anaconda3/Scripts/conda.exe"),
+        Path("C:/ProgramData/miniconda3/Scripts/conda.exe"),
+        home / "anaconda3" / "Scripts" / "conda.exe",
+        home / "miniconda3" / "Scripts" / "conda.exe",
+        home / "miniforge3" / "Scripts" / "conda.exe",
+        home / "mambaforge" / "Scripts" / "conda.exe",
+        Path("/opt/conda/bin/conda"),
+        Path("/usr/local/bin/conda"),
+    ]
+    seen, unique = set(), []
+    for path in found:
+        key = str(path).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
 
 
 def prepare_environment() -> None:
@@ -370,8 +412,12 @@ def _to_numpy(value):
     return np.asarray(value)
 
 
+def conda_path() -> Path | None:
+    return next((c for c in _conda_candidates() if c.exists()), None)
+
+
 def conda_envs() -> list[str]:
-    conda = next((c for c in CONDA_CANDIDATES if c.exists()), None)
+    conda = conda_path()
     if not conda:
         return []
     try:

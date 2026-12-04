@@ -1,24 +1,49 @@
 @echo off
+chcp 936 >nul
 rem AnnoLab launcher
-rem ‰ºòÂÖà‰ΩøÁî® conda ÁéØÂ¢É annolabÔºõÊ≤°ÊúâËØ•ÁéØÂ¢ÉÊó∂Áõ¥Êé•Áî® Anaconda base ÁöÑ Python„ÄÇ
+rem ”≈œ»”√ conda ª∑æ≥ annolab£ª’“≤ªµΩ conda  ±ÕÀªÿ PATH ¿Ôµƒ python°£
 setlocal
-set "CONDA=E:\anaconda3\Scripts\conda.exe"
 set "ENVNAME=annolab"
 cd /d "%~dp0"
 
-if not exist "%CONDA%" (
-    echo [AnnoLab] Êú™ÊâæÂà∞ Anaconda: %CONDA%
-    echo ËØ∑‰øÆÊîπÊú¨Êñá‰ª∂ÈáåÁöÑ CONDA Ë∑ØÂæÑ„ÄÇ
-    pause
-    exit /b 1
-)
+rem 1) ª∑æ≥±‰¡ø”≈œ»£∫set ANNOLAB_CONDA=D:\anaconda3\Scripts\conda.exe
+if defined ANNOLAB_CONDA set "CONDA=%ANNOLAB_CONDA%"
+
+rem 2) ∑Ò‘Ú¥” PATH ¿Ô’“ conda
+if not defined CONDA for /f "delims=" %%i in ('where conda 2^>nul') do if not defined CONDA set "CONDA=%%i"
+
+rem 3) ∂º√ª”–æÕ ‘º∏∏ˆ≥£º˚∞≤◊∞Œª÷√
+if not defined CONDA if exist "%ProgramData%\anaconda3\Scripts\conda.exe" set "CONDA=%ProgramData%\anaconda3\Scripts\conda.exe"
+if not defined CONDA if exist "%ProgramData%\miniconda3\Scripts\conda.exe" set "CONDA=%ProgramData%\miniconda3\Scripts\conda.exe"
+if not defined CONDA if exist "%USERPROFILE%\anaconda3\Scripts\conda.exe" set "CONDA=%USERPROFILE%\anaconda3\Scripts\conda.exe"
+if not defined CONDA if exist "%USERPROFILE%\miniconda3\Scripts\conda.exe" set "CONDA=%USERPROFILE%\miniconda3\Scripts\conda.exe"
+if not defined CONDA if exist "%USERPROFILE%\miniforge3\Scripts\conda.exe" set "CONDA=%USERPROFILE%\miniforge3\Scripts\conda.exe"
+
+if not defined CONDA goto :nopython
 
 "%CONDA%" env list | findstr /r /c:"^%ENVNAME% " >nul
-if errorlevel 1 (
-    echo [AnnoLab] Êú™ÊâæÂà∞ conda ÁéØÂ¢É %ENVNAME%ÔºåÊîπÁî® Anaconda base ÁöÑ Python ÂêØÂä®„ÄÇ
-    "E:\anaconda3\python.exe" main.py %*
-) else (
-    "%CONDA%" run -n %ENVNAME% python main.py %*
-)
+if errorlevel 1 goto :plainpython
 
+"%CONDA%" run -n %ENVNAME% python main.py %*
 if errorlevel 1 pause
+exit /b 0
+
+:plainpython
+echo [AnnoLab] Œ¥’“µΩ conda ª∑æ≥ %ENVNAME%£¨∏ƒ”√µ±«∞ python ∆Ù∂Ø°£
+python main.py %*
+if errorlevel 1 pause
+exit /b 0
+
+:nopython
+echo [AnnoLab] Œ¥’“µΩ conda£¨≥¢ ‘÷±Ω””√ python ∆Ù∂Ø ...
+where python >nul 2>nul
+if errorlevel 1 goto :nothing
+python main.py %*
+if errorlevel 1 pause
+exit /b 0
+
+:nothing
+echo [AnnoLab] Œ¥’“µΩ conda ªÚ python£¨«Îœ»∞≤◊∞ Anaconda ªÚ Python 3.10+°£
+echo          “≤ø…“‘ ÷∂Ø÷∏∂®£∫set ANNOLAB_CONDA=D:\anaconda3\Scripts\conda.exe
+pause
+exit /b 1
