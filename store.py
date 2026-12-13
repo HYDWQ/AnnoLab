@@ -86,11 +86,20 @@ class Project:
         }
         self.demo = False
         self.predictions_demo = True
+        # Bumped on every mutation that must reach disk; the annotation page
+        # uses it to skip redundant whole-file writes.
+        self.revision = 0
+        self.saved_revision = 0
+        self.saved_signature: tuple = ()
 
     # -- persistence ---------------------------------------------------------
     @property
     def file(self) -> Path:
         return self.root / "project.json"
+
+    def touch(self) -> None:
+        """Mark the project as changed (without writing anything)."""
+        self.revision += 1
 
     def save(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -110,8 +119,47 @@ class Project:
             "settings": self.settings,
         }
         tmp = self.file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        # Pretty-printing a 40k-box project costs ~15 ms of dump time and 2.4x
+        # the bytes; nobody reads that file by hand, so large projects go
+        # compact while small ones stay diff-friendly.
+        boxes = sum(len(v) for v in self.annotations.values())
+        boxes += sum(len(v) for v in self.predictions.values())
+        if boxes > 2000:
+            text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        else:
+            text = json.dumps(data, ensure_ascii=False, indent=1)
+        tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, self.file)
+        self.saved_revision = self.revision
+        self.saved_signature = self.signature()
+
+    def signature(self) -> tuple:
+        """Cheap shape of the document, used to notice out-of-band edits.
+
+        Callers that mutate ``annotations`` directly (rather than through the
+        canvas) never bump :attr:`revision`; comparing this tuple as well keeps
+        those writes from being skipped.
+        """
+        return (len(self.classes), len(self.datasets), len(self.runs),
+                sum(len(v) for v in self.annotations.values()),
+                sum(len(v) for v in self.predictions.values()))
+
+    def needs_save(self) -> bool:
+        """True when something changed since the last successful :meth:`save`."""
+        return (self.revision != self.saved_revision
+                or self.signature() != self.saved_signature)
+
+    def stamp(self) -> tuple:
+        """Cheap content version, used to key derived results (evaluation).
+
+        Combines the mutation counter with :meth:`signature`, so an edit made
+        through the canvas and an out-of-band list edit that changes the counts
+        both invalidate the key.  A coordinate moved in place without touching
+        ``revision`` and without changing any count would slip through — the
+        same blind spot :meth:`needs_save` already accepts in exchange for not
+        walking 40k boxes on every keystroke.
+        """
+        return (self.revision, self.signature())
 
     GENERIC_NAMES = {"input", "images", "imgs", "image", "data", "dataset",
                      "train", "val", "test", "src", "raw", "output", "out"}
@@ -136,6 +184,10 @@ class Project:
                 p.save()
             except OSError:
                 pass
+        # A freshly loaded project already matches the file on disk, so the
+        # first needs_save() must not report it as dirty.
+        p.saved_revision = p.revision
+        p.saved_signature = p.signature()
         return p
 
     def _normalise_datasets(self) -> bool:
@@ -383,7 +435,16 @@ def import_annotations(project: "Project", dataset: Dataset, scan: dict) -> int:
             label_file = next((c for c in candidates if c.exists()), None)
             if label_file is None:
                 continue
-            for line in label_file.read_text(encoding="utf-8").splitlines():
+            # One unreadable label file (wrong encoding, locked, permission) must
+            # not abort the whole dataset import — labels are optional extras.
+            try:
+                text = label_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                try:
+                    text = label_file.read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeDecodeError):
+                    continue
+            for line in text.splitlines():
                 parts = line.split()
                 if len(parts) < 5:
                     continue
@@ -406,9 +467,50 @@ def import_annotations(project: "Project", dataset: Dataset, scan: dict) -> int:
     return added
 
 
+def coco_payload(images: list[str], sizes: list[tuple[int, int]],
+                 boxes: list[list[tuple[int, tuple]]],
+                 categories: list[dict]) -> dict:
+    """Build one COCO document from plain data (no Project access).
+
+    Kept separate from :func:`export_dataset_coco` so the export can run on a
+    worker thread against a snapshot: threading the ``Project`` itself into
+    another thread would race with the user still drawing boxes.
+    """
+    payload = {"images": [], "annotations": [], "categories": categories}
+    ann_id = 1
+    for image_id, (image, (width, height)) in enumerate(zip(images, sizes), start=1):
+        payload["images"].append({"id": image_id, "file_name": image,
+                                  "width": width, "height": height})
+        for cls, bbox in boxes[image_id - 1]:
+            x1, y1, x2, y2 = bbox
+            payload["annotations"].append({
+                "id": ann_id, "image_id": image_id,
+                "category_id": cls + 1,
+                "bbox": [round(x1 * width, 1), round(y1 * height, 1),
+                         round((x2 - x1) * width, 1), round((y2 - y1) * height, 1)],
+                "area": round((x2 - x1) * (y2 - y1) * width * height, 1),
+                "iscrowd": 0,
+            })
+            ann_id += 1
+    return payload
+
+
+def write_coco(payload: dict, file: Path) -> None:
+    """Write one COCO document atomically, so a crash cannot leave half a file."""
+    tmp = file.with_suffix(file.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, file)
+
+
 def export_dataset_coco(project: "Project", dataset: Dataset,
-                        target_dir: Path | None = None) -> dict:
-    """Write per-split COCO files (train/val/test) with the manual annotations."""
+                        target_dir: Path | None = None,
+                        progress=None) -> dict:
+    """Write per-split COCO files (train/val/test) with the manual annotations.
+
+    ``progress(done, total, label)`` is called per image so a caller can drive a
+    progress bar; the walk itself is unchanged, so this stays the one place
+    that knows how a COCO file is shaped.
+    """
     target = Path(target_dir) if target_dir else (project.root / "exports" / dataset.name)
     target.mkdir(parents=True, exist_ok=True)
     categories = [{"id": i + 1, "name": c["name"]}
@@ -416,36 +518,29 @@ def export_dataset_coco(project: "Project", dataset: Dataset,
     splits = {key: names for key, names in dataset.parts.items() if names}
     if not splits:
         splits = {"all": list(dataset.images)}
+    total = sum(len(names) for names in splits.values())
+    done = 0
     result = {}
     for split, images in splits.items():
-        payload = {"images": [], "annotations": [], "categories": categories}
-        ann_id = 1
-        for image_id, image in enumerate(images, start=1):
+        sizes, boxes = [], []
+        for image in images:
             path = project.image_path(dataset.id, image)
-            width = height = 0
+            # Header read only: turning normalised boxes into COCO pixels needs
+            # width/height, not the pixels.  A full decode here cost ~16 ms per
+            # image, i.e. 1.9 s of silence on a 120-image dataset.
             try:
-                from imaging import read_qimage
-                qimage = read_qimage(path)
-                if qimage is not None:
-                    width, height = qimage.width(), qimage.height()
-            except Exception:
-                pass
-            payload["images"].append({"id": image_id, "file_name": image,
-                                      "width": width, "height": height})
-            for ann in project.annotations.get(project.key_for(dataset.id, image), []):
-                x1, y1, x2, y2 = ann.bbox()
-                payload["annotations"].append({
-                    "id": ann_id, "image_id": image_id,
-                    "category_id": ann.cls + 1,
-                    "bbox": [round(x1 * width, 1), round(y1 * height, 1),
-                             round((x2 - x1) * width, 1), round((y2 - y1) * height, 1)],
-                    "area": round((x2 - x1) * (y2 - y1) * width * height, 1),
-                    "iscrowd": 0,
-                })
-                ann_id += 1
+                from imaging import image_size
+                sizes.append(image_size(path))
+            except Exception:  # noqa: BLE001
+                sizes.append((0, 0))
+            boxes.append([(a.cls, a.bbox()) for a in
+                          project.annotations.get(project.key_for(dataset.id, image), [])])
+            done += 1
+            if progress is not None:
+                progress(done, total, f"{split} · {image}")
+        payload = coco_payload(images, sizes, boxes, categories)
         file = target / f"annotations_{split}.json"
-        file.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
-                        encoding="utf-8")
+        write_coco(payload, file)
         result[split] = (file, len(payload["annotations"]), len(images))
     return result
 

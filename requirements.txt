@@ -1,6 +1,8 @@
 PySide6>=6.6
 opencv-python>=4.9
 numpy>=1.26
+# inference.py 把 cv2 的 BGR 帧交给 SAM 的 processor 时用的是 PIL.Image
+Pillow>=10.0
 
 # 可选：SAM 3 提示式分割（权重 sam3.pt 需在 Hugging Face 申请授权）
 # sam3>=0.1.4

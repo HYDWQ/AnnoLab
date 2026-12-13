@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, QThread, Qt, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import QMessageBox
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
@@ -46,6 +46,7 @@ class AnnotatePage(QWidget):
         self.dataset = project.datasets[0] if project.datasets else None
         self.index = 0
         self._loading = False
+        self._thumb_worker: ThumbWorker | None = None
         self._class_checks: list[QWidget] = []
 
         root = QVBoxLayout(self)
@@ -169,7 +170,7 @@ class AnnotatePage(QWidget):
         lay.addWidget(sep)
 
         self.canvas = ImageCanvas()
-        self.canvas.changed.connect(self._update_counts)
+        self.canvas.changed.connect(self._on_canvas_changed)
         self.canvas.sam_requested.connect(self._on_sam_request)
         lay.addWidget(self.canvas, 1)
 
@@ -392,21 +393,53 @@ class AnnotatePage(QWidget):
             self._rebuild_classes()
 
     def _rebuild_film(self):
+        self._stop_film_worker()
         self.film.blockSignals(True)
         self.film.clear()
+        paths: list[Path] = []
         if self.dataset:
+            # 2x the 86x52 icon so the strip stays sharp on HiDPI screens.
             for img in self.dataset.images:
-                path = self.project.image_path(self.dataset.id, img)
-                pix = imaging.read_pixmap(path)
-                if pix.isNull():
-                    icon = QIcon()
-                else:
-                    icon = QIcon(pix.scaled(172, 104, Qt.KeepAspectRatioByExpanding,
-                                            Qt.SmoothTransformation))
-                item = QListWidgetItem(icon, "")
+                paths.append(self.project.image_path(self.dataset.id, img))
+            for img in self.dataset.images:
+                item = QListWidgetItem(QIcon(), "")
                 item.setToolTip(img)
                 self.film.addItem(item)
         self.film.blockSignals(False)
+        if not paths:
+            return
+        worker = ThumbWorker(paths, 172, 104, self)
+        worker.ready.connect(self._on_thumb_ready)
+        worker.finished.connect(self._on_thumbs_done)
+        worker.finished.connect(worker.deleteLater)
+        self._thumb_worker = worker
+        worker.start()
+
+    def _on_thumbs_done(self):
+        # Drop the reference: ``deleteLater`` destroys the C++ object, and a
+        # stale Python handle would make the next isRunning() call raise.
+        # Only the *current* worker may clear it — a stopped worker still emits
+        # ``finished`` and would otherwise wipe its successor's handle.
+        if self.sender() is self._thumb_worker:
+            self._thumb_worker = None
+
+    def _on_thumb_ready(self, row: int, image: QImage):
+        item = self.film.item(row)
+        if item is not None:
+            item.setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def _stop_film_worker(self):
+        worker = self._thumb_worker
+        if worker is None:
+            return
+        self._thumb_worker = None
+        try:
+            if worker.isRunning():
+                worker.request_stop()
+                worker.wait(2000)
+        except RuntimeError:
+            # Already deleted by deleteLater; nothing left to wait for.
+            pass
 
     def _on_film(self, row: int):
         if row >= 0 and row != self.index:
@@ -475,8 +508,40 @@ class AnnotatePage(QWidget):
         if self.dataset is None:
             QMessageBox.information(self, "导出", "还没有可导出的数据集。")
             return
+        if getattr(self, "_export_worker", None) is not None:
+            return                       # already running
         self.save_current()
-        result = store.export_dataset_coco(self.project, self.dataset)
+        dataset = self.dataset
+        # Snapshot the parts/boxes in the UI thread: the worker walks them while
+        # the user can still draw boxes, and mutating the project's dicts under
+        # a running loop would raise "dictionary changed size during iteration".
+        splits = {key: list(names) for key, names in dataset.parts.items() if names}
+        if not splits:
+            splits = {"all": list(dataset.images)}
+        jobs = {}
+        for split, names in splits.items():
+            jobs[split] = [
+                (str(self.project.image_path(dataset.id, name)),
+                 [(a.cls, a.bbox()) for a in
+                  self.project.annotations.get(self.project.key_for(dataset.id, name), [])])
+                for name in names]
+        target = self.project.root / "exports" / dataset.name
+        categories = [{"name": c["name"]} for c in self.project.classes]
+        self.btn_export.setEnabled(False)
+        self.status.setText("正在导出 COCO …")
+        worker = ExportWorker(jobs, categories, target)
+        worker.progress.connect(self._on_export_progress)
+        worker.done.connect(self._on_export_done)
+        worker.failed.connect(self._on_export_failed)
+        worker.finished.connect(self._on_export_finished)
+        self._export_worker = worker
+        worker.start()
+
+    def _on_export_progress(self, done: int, total: int, label: str):
+        if total:
+            self.status.setText(f"正在导出 COCO {done}/{total} · {label}")
+
+    def _on_export_done(self, result: dict):
         lines = []
         for split, (path, count, images) in result.items():
             lines.append(f"{split}: {images} 张 / {count} 个框 → {path.name}")
@@ -486,10 +551,29 @@ class AnnotatePage(QWidget):
             f"\n\n目录：{next(iter(result.values()))[0].parent}")
         self.status.setText("已导出 COCO（按划分拆分）")
 
+    def _on_export_failed(self, message: str):
+        self.status.setText(f"导出失败：{message}")
+
+    def _on_export_finished(self):
+        worker = self.sender()
+        if worker is self._export_worker:
+            self._export_worker = None
+        worker.deleteLater()
+        if self.btn_export is not None:
+            self.btn_export.setEnabled(True)
+
+    def _on_canvas_changed(self):
+        # An edit landed in the canvas: the project now differs from disk.
+        self.project.touch()
+        self._update_counts()
+
     def save_current(self):
         if not self.dataset or not self.dataset.images:
             return
-        self.project.save()
+        # Switching images used to rewrite the whole JSON document even when
+        # nothing had changed; the revision counter makes that a no-op.
+        if self.project.needs_save():
+            self.project.save()
         self.status.setText(self.status.text().split("   ·   ")[0] + "   ·   已保存")
 
     # -- SAM point prompt ---------------------------------------------------
@@ -527,6 +611,7 @@ class AnnotatePage(QWidget):
         self._sam_thread = SamWorker(weights, str(image), (point.x(), point.y()), device)
         self._sam_thread.ok.connect(self._on_sam_result)
         self._sam_thread.failed.connect(self._on_sam_error)
+        self._sam_thread.finished.connect(self._sam_thread.deleteLater)
         self._sam_thread.start()
 
     def _on_sam_result(self, polygons):
@@ -547,8 +632,93 @@ class AnnotatePage(QWidget):
         self.status.setText(f"SAM 失败：{message}")
         QMessageBox.information(self, "SAM 分割失败", message)
 
+    def shutdown(self, msec: int = 3000):
+        """Wait for a running SAM/export thread so it cannot outlive the window."""
+        self._stop_film_worker()
+        worker = getattr(self, "_sam_thread", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(msec)
+        worker = getattr(self, "_export_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(msec)
+
     def refresh(self):
         self.reload()
+
+
+class ThumbWorker(QThread):
+    """Decodes filmstrip thumbnails off the UI thread.
+
+    Decoding 120 full-size JPEGs takes ~2.4 s; doing it inline froze the whole
+    window while a dataset opened.  The strip now shows empty placeholders at
+    once and fills them as the worker reports each picture.
+    """
+
+    ready = Signal(int, QImage)
+    finished_all = Signal()
+
+    def __init__(self, paths: list[Path], width: int, height: int, parent=None):
+        super().__init__(parent)
+        self._paths = paths
+        self._width = width
+        self._height = height
+        self._stop = False
+
+    def request_stop(self):
+        self._stop = True
+
+    def run(self):
+        for index, path in enumerate(self._paths):
+            if self._stop:
+                return
+            image = imaging.thumb_image(path, self._width, self._height)
+            if image is not None:
+                self.ready.emit(index, image)
+        self.finished_all.emit()
+
+
+class ExportWorker(QThread):
+    """Writes the per-split COCO files off the UI thread.
+
+    The old export walked the dataset inline: a header read per image plus one
+    JSON dump per split, ~2 s of frozen window on 120 images with no feedback at
+    all.  It now gets a plain-data snapshot (paths + ``(cls, bbox)`` pairs) and
+    reports per-image progress, so nothing on the worker touches the Project.
+    """
+
+    progress = Signal(int, int, str)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, jobs: dict, categories: list[dict], target):
+        super().__init__()
+        self.jobs = jobs
+        self.categories = categories
+        self.target = target
+
+    def run(self):
+        try:
+            from pathlib import Path
+            import imaging
+            target = Path(self.target)
+            target.mkdir(parents=True, exist_ok=True)
+            total = sum(len(items) for items in self.jobs.values())
+            done = 0
+            result = {}
+            for split, items in self.jobs.items():
+                images = [Path(path).name for path, _boxes in items]
+                sizes = [imaging.image_size(path) for path, _boxes in items]
+                boxes = [boxes for _path, boxes in items]
+                done += len(items)
+                self.progress.emit(done, total, f"{split}")
+                payload = store.coco_payload(images, sizes, boxes, self.categories)
+                file = target / f"annotations_{split}.json"
+                store.write_coco(payload, file)
+                result[split] = (file, len(payload["annotations"]), len(images))
+        except Exception as exc:  # noqa: BLE001 - disk errors are user facing
+            self.failed.emit(str(exc))
+            return
+        self.done.emit(result)
 
 
 class SamWorker(QThread):

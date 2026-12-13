@@ -109,6 +109,11 @@ class ImageCanvas(QWidget):
     # -- image --------------------------------------------------------------
     def load(self, path: str | Path) -> bool:
         import imaging
+        # Undo history belongs to one picture: keeping it across images lets a
+        # Ctrl+Z on image B splice image A's annotations into B (and the next
+        # autosave writes them to disk).
+        self._history.clear()
+        self._selected = -1
         pix = imaging.read_pixmap(path)
         if pix.isNull():
             self._pixmap = None

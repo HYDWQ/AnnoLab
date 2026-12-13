@@ -1,4 +1,4 @@
-﻿# AnnoLab 打包脚本 —— 在 conda 环境中执行
+# AnnoLab 打包脚本 —— 在 conda 环境中执行
 #   powershell -ExecutionPolicy Bypass -File build_exe.ps1
 #   换成自己的环境：.\build_exe.ps1 -EnvName annolab
 # 产物：dist\AnnoLab\AnnoLab.exe（整个 dist\AnnoLab 目录拷到目标机器即可运行）
@@ -96,7 +96,7 @@ foreach ($pattern in @("shiboken6*.dll", "pyside6*.dll")) {
         $extra += "--add-binary"; $extra += "$($_.FullName);."
     }
 }
-foreach ($name in @("Qt6Core", "Qt6Gui", "Qt6Widgets", "Qt6Svg", "Qt6Network", "Qt6DBus")) {
+foreach ($name in @("Qt6Core", "Qt6Gui", "Qt6Widgets", "Qt6Svg", "Qt6Network", "Qt6DBus", "Qt6PrintSupport")) {
     $dll = Join-Path $libbin "$name.dll"
     if (Test-Path $dll) { $extra += "--add-binary"; $extra += "$dll;." }
 }
@@ -107,6 +107,7 @@ $args = @(
     "--name", "AnnoLab",
     "--add-data", "assets;assets",
     "--hidden-import", "PySide6.QtSvg",
+    "--hidden-import", "PySide6.QtPrintSupport",
     "--exclude-module", "PyQt5", "--exclude-module", "PyQt6", "--exclude-module", "PySide2",
     "--exclude-module", "tkinter",
     "--exclude-module", "torch", "--exclude-module", "torchvision", "--exclude-module", "torchaudio",

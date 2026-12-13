@@ -75,8 +75,10 @@ class Card(QFrame):
         lay.setContentsMargins(16, 12, 16, 10)
         lay.setSpacing(8)
         lay.addWidget(label(title, "cardTitle"))
+        self._subtitle_label = None
         if subtitle:
-            lay.addWidget(label(subtitle, "faint"))
+            self._subtitle_label = label(subtitle, "faint")
+            lay.addWidget(self._subtitle_label)
         lay.addStretch(1)
         self._right = lay
         sep = QFrame()
@@ -85,6 +87,11 @@ class Card(QFrame):
         self._v.insertWidget(0, bar)
         self._v.insertWidget(1, sep)
         return lay
+
+    def set_subtitle(self, text: str):
+        """Update the faint subtitle created by ``set_header`` (no-op if none)."""
+        if self._subtitle_label is not None:
+            self._subtitle_label.setText(text)
 
     def add_header_widget(self, widget: QWidget):
         self._right.addWidget(widget)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QMessageBox, QPushButton,
@@ -79,6 +79,10 @@ class ModelsPage(QWidget):
         self.project = project
         self.weights = project.settings.get("weights", "")
         self.last_preds: dict = {}
+        self._settings_dirty = False
+        self._inference_dataset_id = ""
+        self._inference_paths: list[str] = []
+        self._inference_auto_convert = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -106,6 +110,9 @@ class ModelsPage(QWidget):
         lay.addLayout(wrap)
         root.addWidget(body, 1)
         self.refresh()
+        # Probing CUDA imports torch (~seconds), so it happens after the window
+        # is up instead of blocking the first paint.
+        QTimer.singleShot(0, self._detect_device)
 
     # ------------------------------------------------------------------
     def _model_list(self) -> QWidget:
@@ -139,37 +146,100 @@ class ModelsPage(QWidget):
         self.weight_edit.setTextInteractionFlags(Qt.TextSelectableByMouse)
         weight.body_layout.addWidget(self.weight_edit)
         chips = QHBoxLayout()
-        for text in ("实例分割", "COCO 80 类", "输入 640 × 640"):
-            chips.addWidget(widgets.Pill(text, "blue" if text == "实例分割" else ""))
+        # The chips used to hard-code "实例分割 · COCO 80 类 · 640×640" even for a
+        # detection model; they now describe whatever is actually selected.
+        self.weight_chips = chips
+        self.chip_widgets: list[QWidget] = []
+        self._fill_chips()
         chips.addStretch(1)
         weight.body_layout.addLayout(chips)
         lay.addWidget(weight)
+        lay.addWidget(self._params_card(), 1)
+        return col
 
+    def _params_card(self) -> QWidget:
+        params = widgets.Card("推理参数", "批量作用于所选数据集")
+
+    def _fill_chips(self):
+        for widget in getattr(self, "chip_widgets", []):
+            widget.setParent(None)
+            widget.deleteLater()
+        self.chip_widgets = []
+        if not hasattr(self, "weight_chips"):
+            return
+        name = Path(self.weights).name.lower() if self.weights else ""
+        info = inference.probe_cached() or {}
+        texts = []
+        if name in self.CATALOG:
+            label, desc = self.CATALOG[name]
+            texts.append(label)
+            texts.append(desc.split(" · ")[-1])
+        elif name:
+            texts.append(Path(self.weights).stem)
+            texts.append(Path(self.weights).suffix.lstrip(".").upper() or "权重")
+        else:
+            texts = ["未选择权重"]
+        if info.get("cuda"):
+            texts.append("CUDA 可用")
+        for text in texts:
+            pill = widgets.Pill(text, "blue" if text in {"YOLOv8n", "YOLOv8s-seg",
+                                                        "YOLOv8m-seg", "SAM 3"} else "")
+            self.chip_widgets.append(pill)
+            self.weight_chips.addWidget(pill)
+
+    def _detect_device(self):
+        """Fill the device combo from the real environment, after startup."""
+        info = inference.probe()
+        if not info.get("cuda") and self.project.settings.get("device") not in ("cpu",):
+            self.device.setCurrentText("cpu")
+            self.device.setToolTip("未检测到可用的 CUDA，已切换为 CPU")
+            self._store_setting("device", "cpu")
+        if hasattr(self, "device_label"):
+            self.device_label.setText(
+                f"计算设备：{'CUDA · ' + info['gpu'] if info['cuda'] else 'CPU（未检测到 CUDA）'}")
+        self._fill_chips()
+
+    def _params_card(self) -> QWidget:
         params = widgets.Card("推理参数", "批量作用于所选数据集")
         grid = QGridLayout()
         grid.setHorizontalSpacing(22)
         grid.setVerticalSpacing(12)
-        self.conf = self._slider_row(grid, 0, 0, "置信度阈值", 0.35)
-        self.iou = self._slider_row(grid, 0, 1, "NMS IoU", 0.50)
+        self.conf = self._slider_row(grid, 0, 0, "置信度阈值",
+                                     self._setting_float("conf", 0.35))
+        self.iou = self._slider_row(grid, 0, 1, "NMS IoU",
+                                    self._setting_float("iou", 0.50))
 
         grid.addWidget(widgets.label("计算设备", "muted"), 2, 0)
         self.device = QComboBox()
         self.device.addItems(["cuda:0", "cpu"])
+        # Defaulting to cuda:0 made every CPU-only machine fail on the first run;
+        # honour the saved choice and let _detect_device() fix the rest after the
+        # window is up (probing imports torch, so it must not run during build).
+        saved = self.project.settings.get("device")
+        if saved in ("cuda:0", "cpu"):
+            self.device.setCurrentText(saved)
         grid.addWidget(self.device, 3, 0)
 
         grid.addWidget(widgets.label("批大小", "muted"), 2, 1)
         self.batch = QComboBox()
         self.batch.addItems(["1", "4", "8", "16"])
-        self.batch.setCurrentText("8")
+        self.batch.setCurrentText(str(self.project.settings.get("batch", 8)))
         grid.addWidget(self.batch, 3, 1)
+
+        # remember the choices so the next launch starts where this one ended
+        self.conf.valueChanged.connect(lambda v: self._store_setting("conf", v / 100))
+        self.iou.valueChanged.connect(lambda v: self._store_setting("iou", v / 100))
+        self.device.currentTextChanged.connect(
+            lambda text: self._store_setting("device", text))
+        self.batch.currentTextChanged.connect(
+            lambda text: self._store_setting("batch", int(text)))
 
         grid.addWidget(widgets.label("数据来源", "muted"), 4, 0, 1, 2)
         self.dataset_combo = QComboBox()
         self.dataset_combo.currentIndexChanged.connect(self._on_dataset_changed)
         grid.addWidget(self.dataset_combo, 5, 0, 1, 2)
         params.body_layout.addLayout(grid)
-        lay.addWidget(params, 1)
-        return col
+        return params
 
     def _on_dataset_changed(self, _index: int):
         dataset = self._current_dataset()
@@ -196,6 +266,31 @@ class ModelsPage(QWidget):
             self.dataset_combo.setCurrentIndex(current)
         self.dataset_combo.blockSignals(False)
 
+    def _setting_float(self, key: str, default: float) -> float:
+        try:
+            return float(self.project.settings.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _store_setting(self, key: str, value):
+        """Persist a control's value without writing project.json on every tick."""
+        if self.project.settings.get(key) == value:
+            return
+        self.project.settings[key] = value
+        self._settings_dirty = True
+        if not hasattr(self, "_settings_timer"):
+            self._settings_timer = QTimer(self)
+            self._settings_timer.setSingleShot(True)
+            self._settings_timer.setInterval(400)
+            self._settings_timer.timeout.connect(self._flush_settings)
+        self._settings_timer.start()
+
+    def _flush_settings(self):
+        if not self._settings_dirty:
+            return
+        self._settings_dirty = False
+        self.project.save()
+
     def _slider_row(self, grid, row, col, title, value):
         box = QVBoxLayout()
         box.setSpacing(4)
@@ -218,7 +313,7 @@ class ModelsPage(QWidget):
         card.setFixedWidth(296)
         lay = card.body_layout
         for index, (text, color) in enumerate((("预计 0 张", theme.ACCENT),
-                                               ("显存占用约 3.2 GB", theme.OK),
+                                               ("计算设备：检测中…", theme.OK),
                                                ("低置信结果自动标记", theme.WARN))):
             row = QWidget()
             h = QHBoxLayout(row)
@@ -230,6 +325,8 @@ class ModelsPage(QWidget):
             label_widget = widgets.label(text, "muted")
             if index == 0:
                 self.estimate_label = label_widget
+            elif index == 1:
+                self.device_label = label_widget
             h.addWidget(label_widget)
             h.addStretch(1)
             lay.addWidget(row)
@@ -301,8 +398,16 @@ class ModelsPage(QWidget):
                 entries.append((name, desc, note, "未下载", "", ""))
         if not entries:
             entries.append(("暂无权重", "点击右上角导入", "", "未设置", "warn", ""))
-        for entry in entries[:6]:
+        # only six rows fit the card, so say so instead of hiding the rest
+        shown = entries[:6]
+        for entry in shown:
             self.model_list.addWidget(self._model_row(*entry))
+        hidden = len(entries) - len(shown)
+        if hidden > 0:
+            more = widgets.label(
+                f"另有 {hidden} 个权重未显示（列表最多 6 项）", "faint")
+            more.setWordWrap(True)
+            self.model_list.addWidget(more)
 
         if self.weights:
             exists = Path(self.weights).exists()
@@ -324,6 +429,14 @@ class ModelsPage(QWidget):
         if dataset is not None and hasattr(self, "estimate_label"):
             self.estimate_label.setText(
                 f"所选数据集 {dataset.count} 张 · 约 {max(1, round(dataset.count * 0.2))} 秒")
+        if hasattr(self, "device_label"):
+            info = inference.probe_cached()      # never imports torch itself
+            if info is None:
+                self.device_label.setText("计算设备：检测中…")
+            else:
+                self.device_label.setText(
+                    f"计算设备：{'CUDA · ' + info['gpu'] if info['cuda'] else 'CPU（未检测到 CUDA）'}")
+        self._fill_chips()
         self._refresh_previews()
 
     def _model_row(self, name, desc, note, state, kind, path: str = "") -> QWidget:
@@ -439,22 +552,49 @@ class ModelsPage(QWidget):
         if not dataset.images:
             QMessageBox.information(self, "提示", "所选数据集没有图像。")
             return
-        paths = [str(self.project.image_path(dataset.id, img)) for img in dataset.images]
-        self.btn_run.setEnabled(False)
-        self.run_hint.setText("正在推理…")
-        try:
-            preds = inference.run_yolo(
-                self.weights, paths, conf=self.conf.value() / 100,
-                iou=self.iou.value() / 100, device=self.device.currentText())
-        except inference.BackendUnavailable as exc:
-            self.run_hint.setText(str(exc))
-            QMessageBox.information(self, "无法推理", str(exc))
+        if getattr(self, "_run_worker", None) and self._run_worker.isRunning():
             return
-        except Exception as exc:  # pragma: no cover - depends on user weights
-            self.run_hint.setText(f"推理失败：{exc}")
+        self._inference_dataset_id = dataset.id
+        self._inference_paths = [
+            str(self.project.image_path(dataset.id, img)) for img in dataset.images]
+        # Batch inference over a whole dataset takes minutes, so it must not run
+        # on the UI thread — the window would be frozen (and Windows would draw
+        # it white) for the entire run.
+        self._set_inference_busy(True)
+        self.run_hint.setText(f"正在推理 {len(self._inference_paths)} 张…")
+        self._inference_auto_convert = auto_convert
+        self._run_worker = RunWorker(
+            self.weights, self._inference_paths, self.conf.value() / 100,
+            self.iou.value() / 100, self.device.currentText(),
+            int(self.batch.currentText() or 8))
+        # Bound methods (owned by this QWidget) queue the signal onto the UI
+        # thread; a bare lambda would run the slot inside the worker thread and
+        # touch widgets / dialogs from there.
+        self._run_worker.done.connect(self._on_run_done)
+        self._run_worker.failed.connect(self._on_run_failed)
+        self._run_worker.finished.connect(self._run_worker.deleteLater)
+        self._run_worker.start()
+
+    def _on_run_done(self, preds: dict):
+        self._finish_inference(preds, getattr(self, "_inference_auto_convert", False))
+
+    def _on_run_failed(self, message: str):
+        self._set_inference_busy(False)
+        self.run_hint.setText(f"推理失败：{message}")
+        QMessageBox.information(self, "无法推理", message)
+
+    def _finish_inference(self, preds: dict, auto_convert: bool):
+        """Collect a background run: write predictions, metrics, history."""
+        self._set_inference_busy(False)
+        weights, paths = self.weights, self._inference_paths
+        dataset_id = self._inference_dataset_id
+        dataset = next((d for d in self.project.datasets if d.id == dataset_id), None)
+        if dataset is None:                    # deleted while the run was going
+            self.run_hint.setText("推理完成，但数据集已被删除，结果未写入")
             return
-        finally:
-            self.btn_run.setEnabled(True)
+        if not preds:
+            self.run_hint.setText("推理完成，但没有得到任何检测框")
+            return
 
         name_to_idx = {c["name"]: i for i, c in enumerate(self.project.classes)}
         detected = sorted({det["name"] for dets in preds.values() for det in dets})
@@ -487,10 +627,18 @@ class ModelsPage(QWidget):
         self.project.predictions_demo = False
         has_gt = any(self.project.annotations.get(
             self.project.key_for(dataset.id, img)) for img in dataset.images)
-        result = metrics.evaluate(self.project, dataset.id) if (has_gt and not auto_convert) else None
+        # Metrics are a courtesy here: if evaluation blows up we still want the
+        # predictions above to reach project.json instead of being thrown away
+        # with the exception.
+        result = None
+        if has_gt and not auto_convert:
+            try:
+                result = metrics.evaluate(self.project, dataset.id)
+            except Exception as exc:  # noqa: BLE001
+                self.run_hint.setText(f"推理完成，但指标计算失败：{exc}")
         self.project.runs.insert(0, {
             "name": f"run-{len(self.project.runs) + 1024}",
-            "model": Path(self.weights).stem,
+            "model": Path(weights).stem if weights else "—",
             "mAP50": result["mAP50"] if result else None,
             "P": result["precision"] if result else None,
             "R": result["recall"] if result else None,
@@ -571,7 +719,24 @@ class ModelsPage(QWidget):
         self._segment_worker.progress.connect(self._on_segment_progress)
         self._segment_worker.done.connect(self._on_segment_done)
         self._segment_worker.failed.connect(self._on_segment_failed)
+        self._segment_worker.finished.connect(self._segment_worker.deleteLater)
         self._segment_worker.start()
+
+    def shutdown(self, msec: int = 3000):
+        """Stop background workers before the window goes away.
+
+        Without this a QThread outlives its page, and Qt tears the widgets down
+        under a running thread — the classic "Internal C++ object already
+        deleted" crash on exit.
+        """
+        worker = getattr(self, "_segment_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.request_stop()
+            worker.wait(msec)
+        worker = getattr(self, "_run_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(msec)
+        self._flush_settings()
 
     def _on_segment_progress(self, index: int, total: int, name: str):
         self.run_hint.setText(f"自动分割 {index}/{total}：{name}")
@@ -679,13 +844,11 @@ class ModelsPage(QWidget):
         ann_id = 1
         for image_id, image in enumerate(dataset.images, start=1):
             path = self.project.image_path(dataset.id, image)
-            width = height = 0
             try:
                 import imaging
-                pix = imaging.read_pixmap(path)
-                width, height = pix.width(), pix.height()
+                width, height = imaging.image_size(path)
             except Exception:
-                pass
+                width, height = 0, 0
             images.append({"id": image_id, "file_name": image,
                            "width": width, "height": height})
             key = self.project.key_for(dataset.id, image)
@@ -716,6 +879,36 @@ class ModelsPage(QWidget):
         return w
 
 
+class RunWorker(QThread):
+    """Runs YOLO batch inference over a dataset off the UI thread."""
+
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, weights: str, paths: list[str], conf: float, iou: float,
+                 device: str, batch: int):
+        super().__init__()
+        self.weights = weights
+        self.paths = paths
+        self.conf = conf
+        self.iou = iou
+        self.device = device
+        self.batch = batch
+
+    def run(self):
+        try:
+            preds = inference.run_yolo(self.weights, self.paths, conf=self.conf,
+                                       iou=self.iou, device=self.device,
+                                       batch=self.batch)
+        except inference.BackendUnavailable as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - depends on user weights
+            self.failed.emit(f"推理失败：{exc}")
+            return
+        self.done.emit(preds)
+
+
 class SegmentWorker(QThread):
     """Runs SAM 3 text-prompt segmentation over a dataset off the UI thread."""
 
@@ -731,11 +924,18 @@ class SegmentWorker(QThread):
         self.prompts = prompts
         self.device = device
         self.conf = conf
+        self._stop = False
+
+    def request_stop(self):
+        """Ask the loop to bail out after the current image."""
+        self._stop = True
 
     def run(self):
         result: dict[str, list[dict]] = {}
         try:
             for index, (name, path) in enumerate(self.images, start=1):
+                if self._stop:
+                    return
                 self.progress.emit(index, len(self.images), name)
                 result[name] = inference.segment_by_text(
                     self.weights, path, self.prompts, self.device, self.conf)

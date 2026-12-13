@@ -91,7 +91,29 @@ def prepare_environment() -> None:
                 break
 
 
-def probe() -> dict:
+_PROBE_CACHE: dict | None = None
+_CONDA_ENVS_CACHE: list[str] | None = None
+
+
+def probe_cached() -> dict | None:
+    """The last probe result, or None — never imports anything itself.
+
+    Widget construction calls this so building a page stays instant; the real
+    :func:`probe` runs later, once the window is up.
+    """
+    return _PROBE_CACHE
+
+
+def probe(refresh: bool = False) -> dict:
+    """Environment snapshot; cached because it imports torch (seconds).
+
+    Callers that only need one field still pay the first call, so results are
+    memoised for the process — the environment does not change while the app
+    runs, and re-detecting on every page switch froze the UI.
+    """
+    global _PROBE_CACHE
+    if _PROBE_CACHE is not None and not refresh:
+        return _PROBE_CACHE
     prepare_environment()
     info = {
         "python": platform.python_version(),
@@ -123,6 +145,7 @@ def probe() -> dict:
         if (vendor / "ultralytics").is_dir():
             info["vendor"] = str(vendor)
             break
+    _PROBE_CACHE = info
     return info
 
 
@@ -149,8 +172,29 @@ class BackendUnavailable(RuntimeError):
     pass
 
 
+_MODEL_CACHE: dict[tuple[str, float], object] = {}
+
+
+def _load_yolo(weights: str):
+    """Load (and cache) an Ultralytics model by path + mtime.
+
+    Building ``YOLO()`` reads and deserialises the checkpoint, so doing it on
+    every inference made a 3-image batch pay the load cost three times over.
+    """
+    key = (str(Path(weights).resolve()), Path(weights).stat().st_mtime)
+    model = _MODEL_CACHE.get(key)
+    if model is None:
+        from ultralytics import YOLO  # type: ignore
+        model = YOLO(weights)
+        # one entry is enough for the normal workflow; drop stale checkpoints
+        for old in [k for k in _MODEL_CACHE if k[0] == key[0]]:
+            _MODEL_CACHE.pop(old, None)
+        _MODEL_CACHE[key] = model
+    return model
+
+
 def run_yolo(weights: str, images: list[str], conf: float = 0.35,
-             iou: float = 0.5, device: str = "cpu") -> dict:
+             iou: float = 0.5, device: str = "cpu", batch: int = 8) -> dict:
     """Run Ultralytics YOLO; returns ``{image_path: [{name, score, box}]}``."""
     prepare_environment()
     if importlib.util.find_spec("ultralytics") is None:
@@ -159,12 +203,28 @@ def run_yolo(weights: str, images: list[str], conf: float = 0.35,
             "或执行：pip install ultralytics")
     if not Path(weights).exists():
         raise BackendUnavailable(f"权重文件不存在：{weights}")
-    from ultralytics import YOLO  # type: ignore
 
-    model = YOLO(weights)
-    results = model.predict(images, conf=conf, iou=iou, device=device, verbose=False)
+    model = _load_yolo(weights)
+    results = model.predict(images, conf=conf, iou=iou, device=device,
+                            batch=max(1, int(batch)), verbose=False)
     out: dict[str, list[dict]] = {}
-    for path, res in zip(images, results):
+    # ``zip`` would silently shift every later box onto the wrong picture as
+    # soon as one image is skipped, so align by the path Ultralytics reports
+    # and only fall back to positional order when it does not report one.
+    # Callers index the dict with the strings they passed in, so map back.
+    alias = {}
+    for path in images:
+        alias[str(Path(path))] = path
+        alias[str(Path(path)).casefold()] = path
+    ordered = list(images)
+    for index, res in enumerate(results):
+        reported = getattr(res, "path", None)
+        if reported:
+            key = alias.get(str(Path(reported)), alias.get(str(Path(reported)).casefold(), reported))
+        else:                                    # positional fallback
+            key = ordered[index] if index < len(ordered) else None
+        if key is None:
+            continue
         h, w = res.orig_shape
         dets: list[dict] = []
         boxes = getattr(res, "boxes", None)
@@ -176,14 +236,14 @@ def run_yolo(weights: str, images: list[str], conf: float = 0.35,
                     "score": float(box.conf[0].item()),
                     "box": [[x1 / w, y1 / h], [x2 / w, y2 / h]],
                 })
-        out[path] = dets
+        out[key] = dets
+    # a picture the model skipped must read as "no detections", not missing
+    for path in ordered:
+        out.setdefault(path, [])
     return out
 
 
 def run_sam(weights: str, images: list[str], device: str = "cuda:0") -> dict:
-    if importlib.util.find_spec("sam3") is None:
-        raise BackendUnavailable(
-            "未检测到 SAM 3。请安装 sam3（pip install sam3）后，再指定权重文件。")
     raise BackendUnavailable("批量推理暂只支持 YOLO；SAM 请在「标注」页用提示点分割。")
 
 
@@ -416,7 +476,15 @@ def conda_path() -> Path | None:
     return next((c for c in _conda_candidates() if c.exists()), None)
 
 
-def conda_envs() -> list[str]:
+def conda_envs(refresh: bool = False) -> list[str]:
+    """Names of the conda environments; cached — the list shells out to conda.
+
+    ``conda env list`` can take seconds (and 20 s on a cold conda), yet the
+    environment page asks for it on every visit.
+    """
+    global _CONDA_ENVS_CACHE
+    if _CONDA_ENVS_CACHE is not None and not refresh:
+        return _CONDA_ENVS_CACHE
     conda = conda_path()
     if not conda:
         return []
@@ -429,23 +497,33 @@ def conda_envs() -> list[str]:
             if not line or line.startswith("#"):
                 continue
             names.append(line.split()[-1])
+        _CONDA_ENVS_CACHE = names
         return names
     except Exception:
         return []
 
 
 def export_environment(project_root: Path) -> Path:
+    """Write the same dependency list the repo ships, not a stale copy.
+
+    The list used to be a hand-maintained literal here, which silently drifted
+    from requirements.txt (it always claimed ultralytics was installed).
+    """
     target = project_root / "environment.yml"
-    target.write_text(
-        "name: annolab\n"
-        "channels:\n  - conda-forge\n  - defaults\n"
-        "dependencies:\n"
-        "  - python=3.10\n"
-        "  - pip\n"
-        "  - pip:\n"
-        "      - PySide6>=6.6\n"
-        "      - opencv-python>=4.9\n"
-        "      - numpy>=1.26\n"
-        "      - ultralytics>=8.2\n",
-        encoding="utf-8")
+    source = Path(__file__).resolve().parent / "requirements.txt"
+    lines = ["name: annolab", "channels:", "  - conda-forge", "  - defaults",
+             "dependencies:", "  - python=3.10", "  - pip:"]
+    try:
+        raw = source.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raw = ["PySide6>=6.6", "opencv-python>=4.9", "numpy>=1.26", "Pillow>=10.0"]
+    for line in raw:
+        entry = line.rstrip()
+        if not entry:
+            continue
+        if entry.lstrip().startswith("#"):
+            lines.append("      # " + entry.lstrip().lstrip("#").strip())
+        else:
+            lines.append("      - " + entry.strip())
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

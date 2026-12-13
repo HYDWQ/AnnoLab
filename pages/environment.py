@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QLabel,
                                QPushButton, QVBoxLayout, QWidget)
 
@@ -28,7 +28,7 @@ class EnvironmentPage(QWidget):
         header.add_widget(self.status_pill)
         self.btn_probe = header.add_button("重新检测", "", "refresh")
         self.btn_export = header.add_button("导出 environment.yml", "primary", "export")
-        self.btn_probe.clicked.connect(self.refresh)
+        self.btn_probe.clicked.connect(lambda: self.refresh(force=True))
         self.btn_export.clicked.connect(self.export_env)
         root.addWidget(header)
 
@@ -54,7 +54,26 @@ class EnvironmentPage(QWidget):
 
         lay.addWidget(self._deploy_strip())
         root.addWidget(body, 1)
-        self.refresh()
+        # Probing imports torch and shells out to conda (up to 20 s), so it must
+        # not run while the window is still being built: schedule it for right
+        # after the event loop starts and only when the page is first shown.
+        self._probed = False
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setSingleShot(True)
+        self._probe_timer.setInterval(0)
+        self._probe_timer.timeout.connect(self.refresh)
+        QTimer.singleShot(0, self._probe_if_visible)
+
+    def _probe_if_visible(self):
+        # Not shown yet: leave the "检测中" placeholder and let showEvent do the
+        # work.  Probing here would be exactly the start-up stall we are fixing.
+        if self.isVisible():
+            self._probe_timer.start()
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if not self._probed:
+            self._probe_timer.start()
 
     # ------------------------------------------------------------------
     def _info_card(self, icon_name, title, subtitle) -> QWidget:
@@ -169,13 +188,36 @@ class EnvironmentPage(QWidget):
         h.addStretch(1)
         btn = QPushButton("查看部署文档")
         btn.setObjectName("ghost")
+        btn.setToolTip("打开项目内的部署说明")
+        btn.clicked.connect(self.show_deploy_doc)
         h.addWidget(btn)
         return card
 
+    def show_deploy_doc(self):
+        """Open README's deployment section, or explain where it lives."""
+        for name in ("README.md", "docs/部署说明.md", "DEPLOY.md"):
+            path = Path(__file__).resolve().parent.parent / name
+            if path.exists():
+                QMessageBox.information(
+                    self, "部署文档",
+                    f"部署步骤见：\n{path}\n\n"
+                    "要点：\n"
+                    "1. 拷贝 dist\\AnnoLab 整个目录到目标机；\n"
+                    "2. 目标机需要 VC++ 运行库；\n"
+                    "3. 首次启动后在「模型与推理」页指定权重目录。")
+                return
+        QMessageBox.information(
+            self, "部署文档",
+            "项目里没有找到 README.md / DEPLOY.md。\n\n"
+            "基础步骤：拷贝 dist\\AnnoLab 整个目录，"
+            "目标机安装 VC++ 运行库，首次启动后指定数据与权重目录。")
+
     # ------------------------------------------------------------------
-    def refresh(self):
-        info = inference.probe()
-        envs = inference.conda_envs()
+    def refresh(self, force: bool = False):
+        # ``force`` is what the "重新检测" button asks for: without it the
+        # memoised probe / conda list would make the button a no-op.
+        info = inference.probe(refresh=force)
+        envs = inference.conda_envs(refresh=force)
         env_name = Path(info["prefix"]).name
         self.card_env._sub.setText(info["prefix"])
         self.card_env._pill.setText("运行中" if env_name else "未知")
@@ -203,6 +245,7 @@ class EnvironmentPage(QWidget):
 
         self.status_pill.setText("环境就绪" if not missing else "待配置")
         self._fill_deps(info)
+        self._probed = True
 
     def _set_details(self, card, pairs):
         widgets.clear_layout(card._detail)

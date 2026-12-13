@@ -92,8 +92,24 @@ class MainWindow(QMainWindow):
         self.pages[0].refresh()
         self.pages[4].refresh()
 
+    def closeEvent(self, event):
+        # Workers run on QThreads owned by the pages; if the window goes first,
+        # Qt deletes widgets while a thread is still touching them.
+        for page in getattr(self, "pages", []):
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception:      # noqa: BLE001 - never block closing
+                    pass
+        super().closeEvent(event)
+
 
 def create_app() -> QApplication:
+    # Must be set before the QApplication exists: on a 125%/150% Windows scaling
+    # this keeps pixmaps crisp and the layout at the sizes we actually designed.
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     inference.prepare_environment()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")

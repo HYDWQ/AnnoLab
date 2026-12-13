@@ -24,17 +24,38 @@ import cv2
 import numpy as np
 
 RESULTS: list[tuple[str, bool, str]] = []
+SKIPPED: list[tuple[str, str]] = []
+
+
+class Skip(Exception):
+    """Raised when a case cannot run in this environment (no weights, no GPU)."""
 
 
 def check(name: str, fn):
     try:
         detail = fn() or ""
-        RESULTS.append((name, True, str(detail)))
-        print(f"PASS  {name}  {detail}")
+    except Skip as exc:
+        SKIPPED.append((name, str(exc)))
+        print(f"SKIP  {name}  {exc}")
+        return
     except Exception as exc:  # noqa: BLE001
         RESULTS.append((name, False, f"{type(exc).__name__}: {exc}"))
         print(f"FAIL  {name}  {type(exc).__name__}: {exc}")
         traceback.print_exc(limit=2)
+        return
+    RESULTS.append((name, True, str(detail)))
+    print(f"PASS  {name}  {detail}")
+
+
+def wait_for_worker(page, attr: str = "_run_worker", timeout: int = 120_000):
+    """Inference runs on a QThread now, so a case must wait for it to finish."""
+    worker = getattr(page, attr, None)
+    if worker is None:
+        raise AssertionError("没有启动后台 worker")
+    if not worker.wait(timeout):
+        raise AssertionError(f"{attr} 在 {timeout // 1000}s 内没有结束")
+    for _ in range(20):      # let the queued done-signal reach the slot
+        app.processEvents()
 
 
 def make_dataset(root: Path, count: int = 3) -> Path:
@@ -412,10 +433,10 @@ def t_sam():
     import inference
     ok, reason = inference.sam_available()
     if not ok:
-        return f"跳过：{reason}"
+        raise Skip(reason)
     weights = inference.MODELS_DIR / "sam3.pt"
     if not weights.exists():
-        return "跳过：没有 SAM 权重"
+        raise Skip("没有 SAM 权重")
     image = TEMP / "src" / "img1.jpg"
     polys = inference.segment_at_point(str(weights), str(image), (0.25, 0.45),
                                        "cuda" if inference.probe()["cuda"] else "cpu")
@@ -430,10 +451,11 @@ def t_inference():
     page = window.pages[3]
     weights = APP_DIR / "models" / "yolov8n.pt"
     if not weights.exists():
-        return "跳过：没有 YOLO 权重"
+        raise Skip("没有 YOLO 权重")
     page.select_weight(str(weights))
     page.dataset_combo.setCurrentIndex(0)
     page.run_inference(auto_convert=False)
+    wait_for_worker(page)
     total = sum(len(v) for v in window.project.predictions.values())
     assert total > 0, "推理没有写入结果"
     return f"{total} 个预测"
@@ -501,8 +523,12 @@ check("数据集 删除（最后一个）", t_delete_dataset)
 # summary
 # ---------------------------------------------------------------------------
 failed = [r for r in RESULTS if not r[1]]
+skipped = SKIPPED
 print("\n" + "=" * 60)
-print(f"共 {len(RESULTS)} 项，通过 {len(RESULTS) - len(failed)}，失败 {len(failed)}")
+print(f"共 {len(RESULTS) + len(skipped)} 项，通过 {len(RESULTS) - len(failed)}，"
+      f"失败 {len(failed)}，跳过 {len(skipped)}")
 for name, ok, detail in failed:
     print(f"  FAIL {name}: {detail}")
+for name, reason in skipped:
+    print(f"  SKIP {name}: {reason}")
 sys.exit(1 if failed else 0)
