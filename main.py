@@ -72,6 +72,10 @@ class MainWindow(QMainWindow):
         self.pages[1].imported.connect(self._on_imported)
         self.pages[3].changed.connect(self._on_models_changed)
         self.navigate(0)
+        # Queued after ModelsPage's own probe, so the cached result is ready and
+        # the sidebar can show the real device without importing torch here.
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self.sidebar.refresh_env)
 
     def navigate(self, index: int):
         index = max(0, min(index, self.stack.count() - 1))

@@ -1,5 +1,9 @@
 """Reusable Qt widgets that implement the AnnoLab visual language."""
 
+import os
+import sys
+from pathlib import Path
+
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QHeaderView, QLabel,
@@ -8,6 +12,17 @@ from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QHeaderView, Q
 
 import icons
 import theme
+
+
+def _env_name_version() -> tuple[str, str]:
+    """Interpreter identity for the sidebar, taken from the running process.
+
+    Importing torch here would cost seconds, so the CUDA label is filled later by
+    :meth:`Sidebar.refresh_env` from the cached probe.
+    """
+    name = os.environ.get("CONDA_DEFAULT_ENV") or Path(sys.prefix).name or "python"
+    return name, f"{sys.version_info.major}.{sys.version_info.minor}"
+
 
 
 def label(text: str, kind: str = "", bold: bool = False, size: int | None = None) -> QLabel:
@@ -219,8 +234,15 @@ class Sidebar(QWidget):
         el = QVBoxLayout(env)
         el.setContentsMargins(10, 8, 10, 8)
         el.setSpacing(3)
-        el.addWidget(self._env_row("conda · annolab", "3.10", theme.OK))
-        el.addWidget(self._env_row("RTX 4060 · 8 GB", "CUDA", theme.ACCENT))
+        # These rows used to hard-code "conda · annolab 3.10 / RTX 4060 8 GB",
+        # which outlived the environment it described.  They now start from the
+        # interpreter actually running the app and are refreshed once the
+        # deferred probe has looked at CUDA.
+        env_name, py_version = _env_name_version()
+        self.env_python = self._env_row(env_name, py_version, theme.OK)
+        self.env_gpu = self._env_row("计算设备", "检测中", theme.ACCENT)
+        el.addWidget(self.env_python)
+        el.addWidget(self.env_gpu)
         lay.addWidget(env)
 
         user = QHBoxLayout()
@@ -251,11 +273,35 @@ class Sidebar(QWidget):
         dot.setFixedSize(6, 6)
         dot.setStyleSheet(f"background:{color}; border-radius:3px;")
         h.addWidget(dot)
-        h.addWidget(label(text, "faint"))
+        left = label(text, "faint")
+        h.addWidget(left)
         r = label(right, "faint")
         h.addStretch(1)
         h.addWidget(r)
+        # Kept so refresh_env() can rewrite them in place.
+        row.left_label = left
+        row.right_label = r
         return row
+
+    def refresh_env(self):
+        """Fill the two environment rows from the deferred probe (never probes)."""
+        try:
+            import inference
+            info = inference.probe_cached() or {}
+        except Exception:                       # noqa: BLE001 - sidebar is cosmetic
+            info = {}
+        gpu = str(info.get("gpu") or "").replace("NVIDIA GeForce ", "").strip()
+        if info.get("cuda") and gpu:
+            right, color = gpu, theme.ACCENT
+        elif info:
+            right, color = "仅 CPU", theme.FAINT
+        else:
+            right, color = "检测中", theme.ACCENT
+        self.env_gpu.left_label.setText("计算设备")
+        self.env_gpu.right_label.setText(right)
+        dot = self.env_gpu.findChild(QLabel)
+        if dot is not None:
+            dot.setStyleSheet(f"background:{color}; border-radius:3px;")
 
     def set_page(self, index: int):
         btn = self.group.button(index)
