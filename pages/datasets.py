@@ -241,10 +241,12 @@ class DatasetsPage(QWidget):
                 value_label.setStyleSheet("")
         if self._scan:
             images = len(self._scan["images"])
-            counts = {k: int(images * s.value() / 100) for k, (s, _v) in self.sliders.items()}
-            self._set_kv(self.sum_train, counts["train"])
-            self._set_kv(self.sum_val, counts["val"])
-            self._set_kv(self.sum_test, counts["test"])
+            # 与导入时的划分保持一致：复用 store.compute_parts，避免预览丢余数
+            split = {k: s.value() for k, (s, _v) in self.sliders.items()}
+            parts = store.compute_parts([str(i) for i in range(images)], split)
+            self._set_kv(self.sum_train, len(parts.get("train", [])))
+            self._set_kv(self.sum_val, len(parts.get("val", [])))
+            self._set_kv(self.sum_test, len(parts.get("test", [])))
 
     def _set_kv(self, row_widget, value: int):
         layout = row_widget.layout()
