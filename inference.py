@@ -31,6 +31,21 @@ VENDOR_DIRS = [
     ROOT.parent / "third_party" / "ultralytics-main",
     ROOT / "third_party" / "ultralytics-main",
 ]
+
+
+def runtime_env_name() -> str:
+    """Human name for the interpreter that is running the app.
+
+    A frozen build lives in PyInstaller's ``_internal`` folder, which is not an
+    environment anyone can activate — printing "_internal / 运行中" reads like a
+    bug.  The packaged app therefore reports its bundled runtime, and a source
+    run reports the conda env (or the plain interpreter) it was started from.
+    """
+    if getattr(sys, "frozen", False):
+        return "内置运行时"
+    return os.environ.get("CONDA_DEFAULT_ENV") or Path(sys.prefix).name or "python"
+
+
 def _conda_candidates() -> list[Path]:
     """Look for conda the way a shell would, then fall back to the usual spots.
 

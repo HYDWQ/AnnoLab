@@ -1,8 +1,6 @@
 """Reusable Qt widgets that implement the AnnoLab visual language."""
 
-import os
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont
@@ -20,14 +18,12 @@ def _env_name_version() -> tuple[str, str]:
     Importing torch here would cost seconds, so the CUDA label is filled later by
     :meth:`Sidebar.refresh_env` from the cached probe.
     """
-    if getattr(sys, "frozen", False):
-        # 打包版跑在 PyInstaller 解包目录里，sys.prefix 叫 "_internal"，
-        # 直接显示出来像没做完，换成用户能看懂的说法。
-        name = "内置运行时"
-    else:
-        name = os.environ.get("CONDA_DEFAULT_ENV") or Path(sys.prefix).name or "python"
+    # 打包版跑在 PyInstaller 解包目录里，sys.prefix 叫 "_internal"，直接显示
+    # 出来像没做完；命名规则统一放在 inference.runtime_env_name()，设置页也用
+    # 同一份，避免两处又各写一套。
+    import inference
+    name = inference.runtime_env_name()
     return name, f"{sys.version_info.major}.{sys.version_info.minor}"
-
 
 
 def label(text: str, kind: str = "", bold: bool = False, size: int | None = None) -> QLabel:

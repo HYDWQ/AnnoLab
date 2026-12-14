@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -89,7 +91,8 @@ class EnvironmentPage(QWidget):
         head.addWidget(ic)
         box = QVBoxLayout()
         box.setSpacing(0)
-        box.addWidget(widgets.label(title, bold=True))
+        title_label = widgets.label(title, bold=True)
+        box.addWidget(title_label)
         self._sub_labels = getattr(self, "_sub_labels", {})
         sub = widgets.label(subtitle, "faint")
         box.addWidget(sub)
@@ -105,6 +108,7 @@ class EnvironmentPage(QWidget):
         lay.addWidget(detail)
         card._pill = pill
         card._sub = sub
+        card._title = title_label
         card._detail = dl
         return card
 
@@ -147,10 +151,11 @@ class EnvironmentPage(QWidget):
             "border:1px solid #E6EAF0;border-radius:7px;padding:6px 9px;"
             'font-family:Consolas,"Cascadia Mono",monospace;font-size:11.5px;')
         lay.addWidget(out)
-        for text in ("embed Python runtime", "bundle sample weights (+224 MB)"):
-            pass
         lay.addWidget(widgets.hline())
-        for key, value in (("上次打包", "—"), ("包体积", "约 60 MB"),
+        # 体积以前写死成"约 60 MB"，跟实际产物（zip 98.6 MB / 解压 248 MB）
+        # 差了一倍多；现在量 dist 和 release 里的真实文件，量不到才退回"未打包"。
+        for key, value in (("上次打包", self._last_build_text()),
+                           ("包体积", self._package_size_text()),
                            ("目标机器", "Win10/11 · 8 GB RAM")):
             lay.addWidget(widgets.KVRow(key, value))
         lay.addStretch(1)
@@ -161,6 +166,49 @@ class EnvironmentPage(QWidget):
             self, "打包", "请在项目目录执行：\n\npowershell -ExecutionPolicy Bypass -File build_exe.ps1"))
         lay.addWidget(btn)
         return card
+
+    # -- 打包信息：量真实产物，不写死数字 ------------------------------
+    def _source_root(self) -> Path:
+        """Project root as laid out in a source checkout.
+
+        Frozen, ``__file__`` lives in ``_internal``, so ``dist/`` and ``release/``
+        are simply not there; :meth:`_package_dir` handles that case separately.
+        """
+        return Path(__file__).resolve().parent.parent
+
+    def _release_dir(self) -> Path:
+        return self._source_root() / "release"
+
+    def _package_dir(self) -> Path:
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).resolve().parent
+        return self._source_root() / "dist" / "AnnoLab"
+
+    def _last_build_text(self) -> str:
+        exe = self._package_dir() / "AnnoLab.exe"
+        try:
+            return datetime.fromtimestamp(exe.stat().st_mtime).strftime("%m-%d %H:%M")
+        except OSError:
+            return "—"
+
+    def _package_size_text(self) -> str:
+        """``解压 248 MB · zip 98.6 MB``, measured; ``未打包`` when absent."""
+        parts = []
+        folder = self._package_dir()
+        if folder.is_dir():
+            total = 0
+            for path in folder.rglob("*"):
+                try:
+                    if path.is_file():
+                        total += path.stat().st_size
+                except OSError:      # a file vanished mid-scan
+                    continue
+            if total:
+                parts.append(f"解压 {total / 1024 / 1024:.0f} MB")
+        zips = sorted(self._release_dir().glob("*.zip")) if self._release_dir().is_dir() else []
+        if zips:
+            parts.append(f"zip {zips[0].stat().st_size / 1024 / 1024:.1f} MB")
+        return " · ".join(parts) if parts else "未打包"
 
     def _deploy_strip(self) -> QWidget:
         card = widgets.Card()
@@ -218,8 +266,13 @@ class EnvironmentPage(QWidget):
         # memoised probe / conda list would make the button a no-op.
         info = inference.probe(refresh=force)
         envs = inference.conda_envs(refresh=force)
-        env_name = Path(info["prefix"]).name
-        self.card_env._sub.setText(info["prefix"])
+        env_name = inference.runtime_env_name()
+        # 打包版没有可激活的环境，"_internal" 只会让人以为坏了：换成 exe 所在
+        # 目录，标题也改叫"内置运行时"，跟侧边栏保持一个说法。
+        frozen = getattr(sys, "frozen", False)
+        self.card_env._title.setText("内置运行时" if frozen else "Conda 环境")
+        self.card_env._sub.setText(
+            str(inference.APP_HOME) if frozen else info["prefix"])
         self.card_env._pill.setText("运行中" if env_name else "未知")
         self.card_env._pill.setStyleSheet(
             f"background:{theme.OK_SOFT};color:{theme.OK};border-radius:9px;"
