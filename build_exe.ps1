@@ -1,4 +1,4 @@
-# AnnoLab 打包脚本 —— 在 conda 环境中执行
+﻿# AnnoLab 打包脚本 —— 在 conda 环境中执行
 #   powershell -ExecutionPolicy Bypass -File build_exe.ps1
 #   换成自己的环境：.\build_exe.ps1 -EnvName annolab
 # 产物：dist\AnnoLab\AnnoLab.exe（整个 dist\AnnoLab 目录拷到目标机器即可运行）

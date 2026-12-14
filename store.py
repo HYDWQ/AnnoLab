@@ -6,8 +6,14 @@ import json
 import os
 import random
 import shutil
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+# 同一个进程里可能同时有界面定时器和后台线程在写项目文件；串行化避免
+# 两个写入者争同一个临时文件（Windows 上第二个会拿到 PermissionError）。
+_SAVE_LOCK = threading.Lock()
 
 import theme
 from demo_data import DEMO_CLASSES, DEMO_GT, DEMO_PRED, DEMO_RUNS
@@ -118,7 +124,6 @@ class Project:
             "runs": self.runs,
             "settings": self.settings,
         }
-        tmp = self.file.with_suffix(".json.tmp")
         # Pretty-printing a 40k-box project costs ~15 ms of dump time and 2.4x
         # the bytes; nobody reads that file by hand, so large projects go
         # compact while small ones stay diff-friendly.
@@ -128,8 +133,29 @@ class Project:
             text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         else:
             text = json.dumps(data, ensure_ascii=False, indent=1)
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, self.file)
+        with _SAVE_LOCK:
+            # 每次都用独立的临时名：即使有并发写入者，也不会互相覆盖同一个
+            # <name>.tmp；写入或替换偶发失败时退避重试（杀毒软件、同步盘会
+            # 短暂占用刚创建的文件）。
+            last_error: OSError | None = None
+            for attempt in range(5):
+                tmp = self.file.with_name(
+                    f".{self.file.name}.{os.getpid()}.{threading.get_ident()}."
+                    f"{attempt}.tmp")
+                try:
+                    tmp.write_text(text, encoding="utf-8")
+                    os.replace(tmp, self.file)
+                    last_error = None
+                    break
+                except OSError as exc:  # noqa: PERF203 - 重试是有意的
+                    last_error = exc
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    time.sleep(0.05 * (attempt + 1))
+            if last_error is not None:
+                raise last_error
         self.saved_revision = self.revision
         self.saved_signature = self.signature()
 

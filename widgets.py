@@ -20,7 +20,12 @@ def _env_name_version() -> tuple[str, str]:
     Importing torch here would cost seconds, so the CUDA label is filled later by
     :meth:`Sidebar.refresh_env` from the cached probe.
     """
-    name = os.environ.get("CONDA_DEFAULT_ENV") or Path(sys.prefix).name or "python"
+    if getattr(sys, "frozen", False):
+        # 打包版跑在 PyInstaller 解包目录里，sys.prefix 叫 "_internal"，
+        # 直接显示出来像没做完，换成用户能看懂的说法。
+        name = "内置运行时"
+    else:
+        name = os.environ.get("CONDA_DEFAULT_ENV") or Path(sys.prefix).name or "python"
     return name, f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
@@ -379,4 +384,3 @@ def make_table(headers: list[str], rows: list[list], widths: list[int] | None = 
     table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     table.setFixedHeight(30 + row_height * len(rows))
     return table
-

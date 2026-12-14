@@ -289,7 +289,14 @@ class ModelsPage(QWidget):
         if not self._settings_dirty:
             return
         self._settings_dirty = False
-        self.project.save()
+        try:
+            self.project.save()
+        except OSError as exc:
+            # 保存失败不能把整个界面带崩：把改动标记回去，下次设置变更时重试。
+            self._settings_dirty = True
+            hint = getattr(self, "run_hint", None)
+            if hint is not None:
+                hint.setText(f"设置暂时保存不了（{exc}），稍后会自动重试")
 
     def _slider_row(self, grid, row, col, title, value):
         box = QVBoxLayout()
