@@ -248,7 +248,7 @@ class Sidebar(QWidget):
 
         user = QHBoxLayout()
         user.setSpacing(9)
-        avatar = QLabel("HYD")
+        avatar = QLabel("H")
         avatar.setFixedSize(26, 26)
         avatar.setAlignment(Qt.AlignCenter)
         avatar.setStyleSheet("background:#DCE6F8; color:#2C6BED; border-radius:13px; font-size:9px; font-weight:700;")
